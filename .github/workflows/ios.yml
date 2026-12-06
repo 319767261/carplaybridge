@@ -1,0 +1,58 @@
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Sources/**"
+      - "web/**"
+      - "project.yml"
+      - "build-ipa.sh"
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode
+        run: |
+          BEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$BEST" ]; then sudo xcode-select -s "$BEST" || true; fi
+          xcode-select -p
+          xcodebuild -version
+
+      - name: xcodegen
+        run: brew install xcodegen
+
+      - name: Build unsigned IPA
+        env:
+          VERSION: "1.0.0"
+          BUILD: ${{ github.run_number }}
+        run: |
+          chmod +x build-ipa.sh
+          ./build-ipa.sh
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarPlayBridge-ipa
+          path: build/*.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## CarPlayBridge IPA"
+            echo ""
+            echo "- run: \`${{ github.run_number }}\`"
+            echo "- 产物: \`build/CarPlayBridge-unsigned.ipa\`"
+          } >> "$GITHUB_STEP_SUMMARY"

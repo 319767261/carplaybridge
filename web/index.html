@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>车机桥 · 接收端</title>
+<style>
+  :root { --fg:#e8eaed; --bg:#000; --accent:#4c8dff; }
+  * { box-sizing: border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font:14px/1.5 -apple-system,"PingFang SC",sans-serif; overflow:hidden; }
+  #stage { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; }
+  canvas { width:100%; height:100%; object-fit:contain; background:#000; touch-action:none; }
+  #hud { position:fixed; left:10px; top:10px; padding:6px 10px; border-radius:8px;
+    background:rgba(20,22,26,.72); backdrop-filter:blur(8px); font-size:12px; letter-spacing:.02em;
+    pointer-events:none; opacity:.9; }
+  #hud b { color:var(--accent); font-weight:600; }
+  #gate { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; padding:24px;
+    background:radial-gradient(120% 80% at 50% 0%,#161a22,#000 70%); text-align:center; z-index:9; }
+  #gate .card { max-width:560px; }
+  #gate h1 { font-size:19px; margin:0 0 12px; }
+  #gate p { margin:8px 0; opacity:.75; font-size:13px; }
+  #gate code { background:rgba(255,255,255,.1); padding:2px 6px; border-radius:6px; }
+  #gate button { margin-top:18px; padding:12px 26px; font-size:15px; border:0; border-radius:10px;
+    background:var(--accent); color:#fff; font-weight:600; }
+  #dot { position:fixed; width:22px; height:22px; margin:-11px 0 0 -11px; border-radius:50%;
+    background:rgba(255,80,80,.75); pointer-events:none; display:none; }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv"></canvas></div>
+<div id="hud">车机桥 · <b id="state">连接中</b> · <span id="stat">0 fps</span></div>
+<div id="dot"></div>
+<div id="gate"><div class="card">
+  <h1>准备接收画面</h1>
+  <p>此页面需要 <code>WebCodecs</code> 视频解码（Chrome 94+ / Edge 94+ 内核对齐）。</p>
+  <p id="gateMsg">正在检测浏览器能力…</p>
+  <button id="go">开始</button>
+</div></div>
+
+<script>
+(() => {
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d', { alpha: false, desynchronized: true });
+  const stateEl = document.getElementById('state');
+  const statEl = document.getElementById('stat');
+  const gate = document.getElementById('gate');
+  const gateMsg = document.getElementById('gateMsg');
+  const dot = document.getElementById('dot');
+
+  const WS_URL = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/stream';
+  const KEYFRAME = 1, GAP = 2, KIND_VIDEO = 1, KIND_TOUCH = 16;
+
+  let ws = null, decoder = null, configured = false;
+  let frames = 0, fpsTimer = performance.now(), retry = 0, waitingKey = true;
+
+  const HDR = 24;
+  function header(kind, stream, flags, seq, ptsUs) {
+    const b = new Uint8Array(HDR), v = new DataView(b.buffer);
+    b[0] = kind; b[1] = stream; b[2] = flags; b[3] = 0;
+    v.setUint32(4, seq >>> 0, true);
+    v.setBigInt64(8, BigInt(ptsUs), true);
+    v.setBigInt64(16, BigInt(Math.round(performance.now() * 1000)), true);
+    return b;
+  }
+
+  if (typeof VideoDecoder === 'undefined' || !window.isSecureContext) {
+    gateMsg.innerHTML = '当前浏览器不支持 WebCodecs 或非安全上下文，无法解码。请换用新版 Chrome/Edge。';
+    document.getElementById('go').style.display = 'none';
+    return;
+  }
+
+  async function configure(msg) {
+    const cfg = {
+      codec: msg.codec || 'avc1.4D401F',
+      codedWidth: msg.width || 1280,
+      codedHeight: msg.height || 720,
+      avc: { format: 'annexb' },
+      optimizeForLatency: true
+    };
+    try {
+      const ok = await VideoDecoder.isConfigSupported(cfg);
+      if (!ok.supported) { gateMsg.textContent = '该编码配置不被支持：' + cfg.codec; return false; }
+    } catch (e) {
+      gateMsg.textContent = '配置检测失败：' + e.message; return false;
+    }
+    if (decoder && decoder.state !== 'closed') decoder.close();
+    decoder = new VideoDecoder({
+      output(frame) { draw(frame); frame.close(); },
+      error(e) { stateEl.textContent = '解码错误'; console.error(e); }
+    });
+    decoder.configure(cfg);
+    configured = true;
+    waitingKey = true;
+    return true;
+  }
+
+  function draw(frame) {
+    if (cv.width !== frame.displayWidth || cv.height !== frame.displayHeight) {
+      cv.width = frame.displayWidth; cv.height = frame.displayHeight;
+    }
+    ctx.drawImage(frame, 0, 0, cv.width, cv.height);
+  }
+
+  function onBinary(buf) {
+    if (buf.byteLength < HDR) return;
+    const bytes = new Uint8Array(buf);
+    const kind = bytes[0], flags = bytes[2];
+    if (kind !== KIND_VIDEO) return;
+    const v = new DataView(buf, 8, 8);
+    const ptsUs = Number(v.getBigInt64(0, true));
+    const key = (flags & KEYFRAME) !== 0;
+    if (!configured || !decoder || decoder.state !== 'configured') return;
+    if (waitingKey && !key) return;
+    if (key) waitingKey = false;
+    if (decoder.decodeQueueSize > 40) return;      // 背压：丢帧保实时
+    try {
+      decoder.decode(new EncodedVideoChunk({
+        type: key ? 'key' : 'delta',
+        timestamp: ptsUs,
+        data: bytes.subarray(HDR)
+      }));
+      frames++;
+    } catch (e) { /* 忽略单帧错误，等下一个关键帧 */ }
+  }
+
+  function connect() {
+    ws = new WebSocket(WS_URL);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => { stateEl.textContent = '已连接'; retry = 0; };
+    ws.onclose = () => {
+      stateEl.textContent = '已断开，重连中';
+      configured = false; waitingKey = true;
+      retry = Math.min(retry + 1, 6);
+      setTimeout(connect, Math.min(1000 * retry, 5000));
+    };
+    ws.onerror = () => { stateEl.textContent = '连接错误'; };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'hello') {
+            gateMsg.textContent = '已收到编码参数 ' + msg.width + 'x' + msg.height;
+            configure(msg);
+          }
+        } catch {}
+        return;
+      }
+      onBinary(ev.data);
+    };
+  }
+
+  // ---------- 反向触控 ----------
+  function sendTouch(pressed, x, y) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const payload = new Uint8Array(1 + 6);
+    payload[0] = 1;
+    payload[1] = 0;
+    payload[2] = pressed ? 1 : 0;
+    const v = new DataView(payload.buffer);
+    v.setUint16(3, Math.round(Math.max(0, Math.min(1, x)) * 65535), true);
+    v.setUint16(5, Math.round(Math.max(0, Math.min(1, y)) * 65535), true);
+    const h = header(KIND_TOUCH, 0, 0, 1, Math.round(performance.now() * 1000));
+    const out = new Uint8Array(HDR + payload.length);
+    out.set(h, 0); out.set(payload, HDR);
+    ws.send(out);
+  }
+
+  function pos(ev) {
+    const r = cv.getBoundingClientRect();
+    return { x: (ev.clientX - r.left) / r.width, y: (ev.clientY - r.top) / r.height };
+  }
+
+  cv.addEventListener('pointerdown', ev => {
+    cv.setPointerCapture(ev.pointerId);
+    const p = pos(ev);
+    dot.style.display = 'block';
+    dot.style.left = (p.x * innerWidth) + 'px';
+    dot.style.top = (p.y * innerHeight) + 'px';
+    sendTouch(true, p.x, p.y);
+  }, { passive: true });
+
+  cv.addEventListener('pointermove', ev => {
+    if (!ev.pressure && ev.buttons === 0) return;
+    const p = pos(ev);
+    sendTouch(true, p.x, p.y);
+  }, { passive: true });
+
+  const up = ev => { dot.style.display = 'none'; const p = pos(ev); sendTouch(false, p.x, p.y); };
+  cv.addEventListener('pointerup', up, { passive: true });
+  cv.addEventListener('pointercancel', up, { passive: true });
+
+  setInterval(() => {
+    const now = performance.now();
+    const dt = (now - fpsTimer) / 1000;
+    if (dt >= 1) {
+      statEl.textContent = (frames / dt).toFixed(0) + ' fps · q' + (decoder ? decoder.decodeQueueSize : 0);
+      frames = 0; fpsTimer = now;
+    }
+  }, 500);
+
+  document.getElementById('go').addEventListener('click', () => {
+    gate.style.display = 'none';
+    connect();
+  });
+
+  window.addEventListener('beforeunload', () => { try { ws && ws.close(); } catch {} });
+})();
+</script>
+</body>
+</html>
